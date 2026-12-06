@@ -57,6 +57,7 @@ namespace Microsoft.Build.Tasks
         private Encoding _standardErrorEncoding;
         private Encoding _standardOutputEncoding;
         private string _command;
+        private string[] _argumentList;
 
         // '^' before _any_ character escapes that character, don't escape it.
         private static readonly char[] _charactersToEscape = { '(', ')', '=', ';', '!', ',', '&', ' ' };
@@ -78,6 +79,25 @@ namespace Microsoft.Build.Tasks
                 }
             }
         }
+
+        /// <summary>
+        /// Arguments to pass to the executable named by <see cref="Command"/>.
+        /// When set, <see cref="Command"/> must contain only the executable name or path,
+        /// and the executable is started directly without a command processor. Each string is
+        /// passed as one argument without shell expansion or path normalization.
+        /// Set <see cref="UseArgumentList"/> to true to select direct execution when this array is empty.
+        /// </summary>
+        public string[] ArgumentList
+        {
+            get => _argumentList;
+            set => _argumentList = value;
+        }
+
+        /// <summary>
+        /// Set to true to execute <see cref="Command"/> directly, including when no arguments are supplied.
+        /// Assigning <see cref="ArgumentList"/> also selects direct execution.
+        /// </summary>
+        public bool UseArgumentList { get; set; }
 
         public string WorkingDirectory { get; set; }
 
@@ -296,7 +316,10 @@ namespace Microsoft.Build.Tasks
             }
             finally
             {
-                DeleteTempFile(_batchFile);
+                if (_batchFile is not null)
+                {
+                    DeleteTempFile(_batchFile);
+                }
             }
         }
 
@@ -361,7 +384,7 @@ namespace Microsoft.Build.Tasks
             // Dont print the command line if Echo is Off.
             if (!EchoOff)
             {
-                base.LogToolCommand(Command);
+                base.LogToolCommand(ShouldUseArgumentList ? message : Command);
             }
         }
 
@@ -456,6 +479,12 @@ namespace Microsoft.Build.Tasks
                 return false;
             }
 
+            if (ShouldUseArgumentList && UseCommandProcessor)
+            {
+                Log.LogErrorWithCodeFromResources("Exec.ArgumentListWithCommandProcessor");
+                return false;
+            }
+
             // determine what the working directory for the exec command is going to be -- if the user specified a working
             // directory use that, otherwise default to the project directory (TaskEnvironment.ProjectDirectory).
             _workingDirectory = !string.IsNullOrEmpty(WorkingDirectory)
@@ -467,7 +496,7 @@ namespace Microsoft.Build.Tasks
 
             // if the working directory is a UNC path, and all drive letters are mapped, bail out, because the pushd command
             // will not be able to auto-map to the UNC path
-            if (workingDirectoryIsUNC && AllDrivesMapped())
+            if (!ShouldUseArgumentList && workingDirectoryIsUNC && AllDrivesMapped())
             {
                 Log.LogErrorWithCodeFromResources(
                     "Exec.AllDriveLettersMappedError",
@@ -514,7 +543,7 @@ namespace Microsoft.Build.Tasks
         /// <returns>path to cmd.exe</returns>
         protected override string GenerateFullPathToTool()
         {
-            return CommandProcessorPath.Value;
+            return ShouldUseArgumentList ? Command : CommandProcessorPath.Value;
         }
 
         private static readonly Lazy<string> CommandProcessorPath = new Lazy<string>(() =>
@@ -552,14 +581,18 @@ namespace Microsoft.Build.Tasks
         /// <returns>working directory</returns>
         protected override string GetWorkingDirectory()
         {
-            // If the working directory is UNC, we're going to use "pushd" in the batch file to set it.
-            // If it's invalid, pushd won't fail: it will just go ahead and use the system folder.
-            // So verify it's valid here.
             if (!FileSystems.Default.DirectoryExists(_workingDirectory))
             {
                 throw new DirectoryNotFoundException(ResourceUtilities.FormatResourceStringStripCodeAndKeyword("Exec.InvalidWorkingDirectory", _workingDirectory.OriginalValue));
             }
 
+            if (ShouldUseArgumentList)
+            {
+                return _workingDirectory;
+            }
+
+            // If the working directory is UNC, we're going to use "pushd" in the batch file to set it.
+            // If it's invalid, pushd won't fail: it will just go ahead and use the system folder.
             if (workingDirectoryIsUNC)
             {
                 // if the working directory for the exec command is UNC, set the process working directory to the system path
@@ -664,6 +697,20 @@ namespace Microsoft.Build.Tasks
             }
         }
 
+        protected override IEnumerable<string> GenerateCommandLineArguments()
+        {
+            return ShouldUseArgumentList ? GetArgumentList() : base.GenerateCommandLineArguments();
+        }
+
+        protected override IEnumerable<string> GenerateResponseFileArguments()
+        {
+            return ShouldUseArgumentList ? Array.Empty<string>() : base.GenerateResponseFileArguments();
+        }
+
+        private IEnumerable<string> GetArgumentList() => ArgumentList ?? Array.Empty<string>();
+
+        private bool ShouldUseArgumentList => UseArgumentList || ArgumentList is not null;
+
         private bool ShouldEscapeCharacter(char c)
         {
             for (int i = 0; i < _charactersToEscape.Length; i++)
@@ -682,14 +729,14 @@ namespace Microsoft.Build.Tasks
         #region Overridden properties
 
         /// <summary>
-        /// Exec runs a shell command, so its command line is not a list of arguments.
+        /// Exec runs a shell command unless an explicit argument list is supplied.
         /// </summary>
-        internal override bool SupportsArgumentLists => false;
+        internal override bool SupportsArgumentLists => ShouldUseArgumentList;
 
         /// <summary>
         /// The name of the tool to execute
         /// </summary>
-        protected override string ToolName => NativeMethodsShared.IsWindows ? "cmd.exe" : "sh";
+        protected override string ToolName => ShouldUseArgumentList ? Command : NativeMethodsShared.IsWindows ? "cmd.exe" : "sh";
 
         /// <summary>
         /// Importance with which to log ordinary messages in the
